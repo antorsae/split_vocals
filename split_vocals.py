@@ -101,6 +101,13 @@ Stereo modes (ranked by expected quality):
         help="Device to run inference on",
     )
     parser.add_argument(
+        "--dtype",
+        type=str,
+        choices=["float32", "float16", "bfloat16"],
+        default="float16",
+        help="Model precision (default: float16 for lower VRAM)",
+    )
+    parser.add_argument(
         "--keep-original-sample-rate",
         action="store_true",
         help="Resample output to original sample rate (default: output at 48kHz)",
@@ -419,10 +426,12 @@ def main() -> None:
 
     # Load model and processor
     logger.info(f"Loading model: {args.model}")
+    dtype_map = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}
+    dtype = dtype_map[args.dtype]
     model = SAMAudio.from_pretrained(args.model)
     processor = SAMAudioProcessor.from_pretrained(args.model)
-    model = model.eval().to(args.device)
-    logger.info(f"Model loaded on {args.device}")
+    model = model.eval().to(device=args.device, dtype=dtype)
+    logger.info(f"Model loaded on {args.device} with dtype {args.dtype}")
 
     # Create separator
     separator = VocalSeparator(

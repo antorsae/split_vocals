@@ -5,7 +5,7 @@ Split lead vocals from stereo songs using [SAM-Audio](https://github.com/faceboo
 ## Requirements
 
 - Python 3.10+
-- CUDA GPU with 24GB+ VRAM recommended
+- CUDA GPU with 12GB+ VRAM (float16, default) or 48GB+ (float32)
 - FFmpeg (system-level)
 
 ```bash
@@ -60,6 +60,7 @@ python split_vocals.py -i song.flac
 | `--stereo-mode` | `spectral` | Stereo processing mode |
 | `--keep-original-sample-rate` | false | Output at original sample rate |
 | `--device` | `cuda` | Device (cuda/cuda:N/cpu) |
+| `--dtype` | `float16` | Model precision (float16/bfloat16/float32) |
 | `--description` | "Lead vocals, singing voice" | Sound to extract |
 
 ### Stereo Modes (ranked by quality)
@@ -88,6 +89,9 @@ python split_vocals.py -i song.flac --keep-original-sample-rate
 
 # Custom vocal description
 python split_vocals.py -i song.mp3 --description "Female singing voice"
+
+# Full precision (requires 48GB+ VRAM)
+python split_vocals.py -i song.flac --dtype float32
 ```
 
 ## License
