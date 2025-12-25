@@ -1,0 +1,73 @@
+# split_vocals
+
+Split lead vocals from stereo songs using [SAM-Audio](https://github.com/facebookresearch/sam-audio).
+
+## Requirements
+
+- Python 3.10+
+- CUDA GPU with 24GB+ VRAM recommended
+- [SAM-Audio](https://github.com/facebookresearch/sam-audio) installed
+
+## Installation
+
+```bash
+# Install SAM-Audio first
+pip install git+https://github.com/facebookresearch/sam-audio.git
+
+# Authenticate with HuggingFace (required for model weights)
+huggingface-cli login
+```
+
+## Usage
+
+```bash
+# Basic usage (outputs at 48kHz, spectral stereo mode)
+python split_vocals.py -i song.flac
+
+# Outputs: song-vocals.flac, song-novocals.flac
+```
+
+### Options
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-i, --input` | required | Input file (wav/flac/mp3) |
+| `-o, --output-dir` | input dir | Output directory |
+| `--model` | `facebook/sam-audio-large` | Model to use |
+| `--candidates` | 8 | Reranking candidates (higher = better, slower) |
+| `--stereo-mode` | `spectral` | Stereo processing mode |
+| `--keep-original-sample-rate` | false | Output at original sample rate |
+| `--device` | `cuda` | Device (cuda/cuda:N/cpu) |
+| `--description` | "Lead vocals, singing voice" | Sound to extract |
+
+### Stereo Modes (ranked by quality)
+
+| Mode | Inferences | Description |
+|------|------------|-------------|
+| `spectral` | 1 | **Best** - Wiener-like spectral masking, preserves true stereo field |
+| `mid-side` | 2 | **Great** - M/S processing, ideal for center-panned vocals |
+| `separate` | 2 | **Good** - Process L/R independently |
+| `mono` | 1 | **Basic** - Mix to mono, duplicate output (fastest) |
+
+### Examples
+
+```bash
+# Max quality
+python split_vocals.py -i song.flac --candidates 16
+
+# Use specific GPU
+CUDA_VISIBLE_DEVICES=1 python split_vocals.py -i song.flac
+
+# Mid-side stereo processing
+python split_vocals.py -i song.wav --stereo-mode mid-side
+
+# Keep original 96kHz sample rate
+python split_vocals.py -i song.flac --keep-original-sample-rate
+
+# Custom vocal description
+python split_vocals.py -i song.mp3 --description "Female singing voice"
+```
+
+## License
+
+MIT
