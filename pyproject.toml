@@ -1,0 +1,22 @@
+[project]
+name = "split-vocals"
+version = "0.1.0"
+description = "Split lead vocals from stereo songs using SAM-Audio"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.0",
+    "torchaudio>=2.0",
+    "sam-audio @ git+https://github.com/facebookresearch/sam-audio.git",
+]
+
+[project.scripts]
+split-vocals = "split_vocals:main"
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["split_vocals"]

@@ -6,22 +6,32 @@ Split lead vocals from stereo songs using [SAM-Audio](https://github.com/faceboo
 
 - Python 3.10+
 - CUDA GPU with 24GB+ VRAM recommended
-- [SAM-Audio](https://github.com/facebookresearch/sam-audio) installed
 
 ## Installation
 
 ```bash
-# Install SAM-Audio first
-pip install git+https://github.com/facebookresearch/sam-audio.git
+# Install from GitHub
+pip install git+https://github.com/antorsae/split_vocals.git
 
 # Authenticate with HuggingFace (required for model weights)
 huggingface-cli login
 ```
 
+Or clone and install locally:
+
+```bash
+git clone https://github.com/antorsae/split_vocals.git
+cd split_vocals
+pip install .
+```
+
 ## Usage
 
 ```bash
-# Basic usage (outputs at 48kHz, spectral stereo mode)
+# After pip install, use the split-vocals command:
+split-vocals -i song.flac
+
+# Or run directly:
 python split_vocals.py -i song.flac
 
 # Outputs: song-vocals.flac, song-novocals.flac
