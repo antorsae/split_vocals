@@ -6,6 +6,18 @@ Split lead vocals from stereo songs using [SAM-Audio](https://github.com/faceboo
 
 - Python 3.10+
 - CUDA GPU with 24GB+ VRAM recommended
+- FFmpeg (system-level)
+
+```bash
+# Arch Linux
+sudo pacman -S ffmpeg
+
+# Ubuntu/Debian
+sudo apt install ffmpeg
+
+# macOS
+brew install ffmpeg
+```
 
 ## Installation
 
@@ -14,7 +26,7 @@ Split lead vocals from stereo songs using [SAM-Audio](https://github.com/faceboo
 pip install git+https://github.com/antorsae/split_vocals.git
 
 # Authenticate with HuggingFace (required for model weights)
-huggingface-cli login
+hf auth login
 ```
 
 Or clone and install locally:
