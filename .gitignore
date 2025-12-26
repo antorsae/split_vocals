@@ -8,6 +8,7 @@ venv/
 dist/
 build/
 .eggs/
+.checkpoints/
 *.wav
 *.flac
 *.mp3

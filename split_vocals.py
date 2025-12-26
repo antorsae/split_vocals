@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Callable
 
 import torch
+import torch.nn.functional as F
 import torchaudio
 
 from sam_audio import SAMAudio, SAMAudioProcessor
@@ -88,6 +89,18 @@ Stereo modes (ranked by expected quality):
         help="Number of reranking candidates (higher = better quality, slower)",
     )
     parser.add_argument(
+        "--candidate-batch-size",
+        type=int,
+        default=None,
+        help="Process reranking candidates in smaller batches to reduce VRAM",
+    )
+    parser.add_argument(
+        "--ranker-batch-size",
+        type=int,
+        default=None,
+        help="Batch size for reranking to reduce VRAM on ranker device",
+    )
+    parser.add_argument(
         "--stereo-mode",
         type=StereoMode,
         choices=list(StereoMode),
@@ -99,6 +112,30 @@ Stereo modes (ranked by expected quality):
         type=str,
         default="cuda" if torch.cuda.is_available() else "cpu",
         help="Device to run inference on",
+    )
+    parser.add_argument(
+        "--decoder-device",
+        type=str,
+        default=None,
+        help="Optional device for DACVAE decoder (e.g., cuda:1)",
+    )
+    parser.add_argument(
+        "--ranker-device",
+        type=str,
+        default=None,
+        help="Optional device for rerankers (e.g., cuda:2)",
+    )
+    parser.add_argument(
+        "--text-encoder-device",
+        type=str,
+        default=None,
+        help="Optional device for text encoder (defaults to ranker device)",
+    )
+    parser.add_argument(
+        "--vision-encoder-device",
+        type=str,
+        default=None,
+        help="Optional device for vision encoder (defaults to ranker device)",
     )
     parser.add_argument(
         "--dtype",
@@ -117,6 +154,48 @@ Stereo modes (ranked by expected quality):
         type=str,
         default="Lead vocals, singing voice",
         help="Description of the sound to extract",
+    )
+    parser.add_argument(
+        "--mask-power",
+        type=float,
+        default=1.0,
+        help="Spectral mask exponent (1.0 = default, higher = harder mask)",
+    )
+    parser.add_argument(
+        "--mask-floor",
+        type=float,
+        default=0.0,
+        help="Spectral mask floor to reduce warble (0 disables)",
+    )
+    parser.add_argument(
+        "--vocals-highpass-hz",
+        type=float,
+        default=0.0,
+        help="High-pass filter cutoff for vocals stem in Hz (0 disables)",
+    )
+    parser.add_argument(
+        "--vocals-gate-db",
+        type=float,
+        default=0.0,
+        help="Gate vocals below this dB relative to peak (0 disables)",
+    )
+    parser.add_argument(
+        "--max-seconds",
+        type=float,
+        default=0.0,
+        help="Process only the first N seconds (0 disables, full file)",
+    )
+    parser.add_argument(
+        "--chunk-seconds",
+        type=float,
+        default=60.0,
+        help="Process audio in chunks of N seconds (0 = no chunking)",
+    )
+    parser.add_argument(
+        "--overlap-seconds",
+        type=float,
+        default=2.0,
+        help="Overlap between chunks for crossfade stitching",
     )
     return parser.parse_args()
 
@@ -146,6 +225,59 @@ def to_stereo(audio: torch.Tensor) -> torch.Tensor:
     if audio.shape[0] == 1:
         return audio.repeat(2, 1)
     return audio
+
+
+def crossfade_chunks(
+    chunks: list[torch.Tensor],
+    overlap_samples: int,
+) -> torch.Tensor:
+    """
+    Stitch chunks together with linear crossfade in overlapping regions.
+
+    Args:
+        chunks: List of (T,) or (C, T) tensors
+        overlap_samples: Number of samples that overlap between consecutive chunks
+
+    Returns:
+        Single tensor with all chunks stitched together
+    """
+    if len(chunks) == 1:
+        return chunks[0]
+
+    if overlap_samples <= 0:
+        return torch.cat(chunks, dim=-1)
+
+    # Create fade curves
+    fade_out = torch.linspace(1.0, 0.0, overlap_samples)
+    fade_in = torch.linspace(0.0, 1.0, overlap_samples)
+
+    result_parts = []
+    for i, chunk in enumerate(chunks):
+        if i == 0:
+            # First chunk: keep all except overlap region, apply fade_out to end
+            non_overlap = chunk[..., :-overlap_samples]
+            overlap_region = chunk[..., -overlap_samples:] * fade_out
+            result_parts.append(non_overlap)
+            result_parts.append(overlap_region)
+        elif i == len(chunks) - 1:
+            # Last chunk: apply fade_in to start, keep rest
+            overlap_region = chunk[..., :overlap_samples] * fade_in
+            # Add to previous overlap region
+            result_parts[-1] = result_parts[-1] + overlap_region
+            result_parts.append(chunk[..., overlap_samples:])
+        else:
+            # Middle chunks: fade_in at start, fade_out at end
+            overlap_start = chunk[..., :overlap_samples] * fade_in
+            # Add to previous overlap region
+            result_parts[-1] = result_parts[-1] + overlap_start
+            # Keep middle
+            middle = chunk[..., overlap_samples:-overlap_samples]
+            result_parts.append(middle)
+            # Fade out end
+            overlap_end = chunk[..., -overlap_samples:] * fade_out
+            result_parts.append(overlap_end)
+
+    return torch.cat(result_parts, dim=-1)
 
 
 def save_audio(
@@ -178,18 +310,86 @@ class VocalSeparator:
         model: SAMAudio,
         processor: SAMAudioProcessor,
         device: str,
+        dtype: torch.dtype,
         description: str,
         candidates: int,
+        candidate_batch_size: int | None,
+        ranker_batch_size: int | None,
+        mask_power: float,
+        mask_floor: float,
+        vocals_highpass_hz: float,
+        vocals_gate_db: float,
+        chunk_samples: int = 0,
+        overlap_samples: int = 0,
     ):
         self.model = model
         self.processor = processor
         self.device = device
+        self.dtype = dtype
         self.description = description
         self.candidates = candidates
+        self.candidate_batch_size = candidate_batch_size
+        self.ranker_batch_size = ranker_batch_size
+        self.mask_power = mask_power
+        self.mask_floor = mask_floor
+        self.vocals_highpass_hz = vocals_highpass_hz
+        self.vocals_gate_db = vocals_gate_db
+        self.chunk_samples = chunk_samples
+        self.overlap_samples = overlap_samples
 
-    def separate_mono(self, mono: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _apply_vocals_gate(self, vocals: torch.Tensor) -> torch.Tensor:
+        if self.vocals_gate_db == 0.0:
+            return vocals
+        if vocals.numel() == 0:
+            return vocals
+        squeeze = False
+        if vocals.dim() == 1:
+            vocals = vocals.unsqueeze(0)
+            squeeze = True
+        mono = vocals.abs().mean(dim=0, keepdim=True).unsqueeze(0)
+        env_win = max(1, int(0.05 * MODEL_SAMPLE_RATE))
+        if env_win % 2 == 0:
+            env_win += 1
+        env = F.avg_pool1d(mono, kernel_size=env_win, stride=1, padding=env_win // 2)
+        peak = env.max().item()
+        if peak <= 0:
+            return vocals.squeeze(0) if squeeze else vocals
+        threshold = peak * (10 ** (self.vocals_gate_db / 20.0))
+        mask = (env >= threshold).to(vocals.dtype)
+        smooth_win = max(1, int(0.01 * MODEL_SAMPLE_RATE))
+        if smooth_win % 2 == 0:
+            smooth_win += 1
+        if smooth_win > 1:
+            mask = F.avg_pool1d(
+                mask, kernel_size=smooth_win, stride=1, padding=smooth_win // 2
+            ).clamp(0.0, 1.0)
+        vocals = vocals * mask.squeeze(0)
+        return vocals.squeeze(0) if squeeze else vocals
+
+    def _apply_vocals_highpass(self, vocals: torch.Tensor) -> torch.Tensor:
+        if self.vocals_highpass_hz <= 0:
+            return vocals
+        cutoff = self.vocals_highpass_hz
+        if cutoff >= MODEL_SAMPLE_RATE / 2:
+            return vocals
+        if vocals.dim() == 1:
+            vocals = vocals.unsqueeze(0)
+            filtered = torchaudio.functional.highpass_biquad(
+                vocals, MODEL_SAMPLE_RATE, cutoff
+            )
+            return filtered.squeeze(0)
+        return torchaudio.functional.highpass_biquad(
+            vocals, MODEL_SAMPLE_RATE, cutoff
+        )
+
+    def _postprocess_vocals(self, vocals: torch.Tensor) -> torch.Tensor:
+        vocals = self._apply_vocals_highpass(vocals)
+        vocals = self._apply_vocals_gate(vocals)
+        return vocals
+
+    def _separate_mono_single(self, mono: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """
-        Separate a mono audio tensor.
+        Separate a mono audio tensor (single chunk, no chunking).
 
         Args:
             mono: (1, T) or (T,) tensor at MODEL_SAMPLE_RATE
@@ -199,6 +399,9 @@ class VocalSeparator:
         """
         if mono.dim() == 1:
             mono = mono.unsqueeze(0)
+
+        # Convert audio to model dtype before processing
+        mono = mono.to(dtype=self.dtype)
 
         batch = self.processor(
             audios=[mono],
@@ -210,10 +413,71 @@ class VocalSeparator:
                 batch,
                 predict_spans=True,
                 reranking_candidates=self.candidates,
+                candidate_batch_size=self.candidate_batch_size,
+                ranker_batch_size=self.ranker_batch_size,
             )
 
         vocals = result.target[0].cpu()
         residual = result.residual[0].cpu()
+        return vocals, residual
+
+    def separate_mono(self, mono: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Separate a mono audio tensor, using chunking if configured.
+
+        Args:
+            mono: (1, T) or (T,) tensor at MODEL_SAMPLE_RATE
+
+        Returns:
+            (vocals, residual) each as (T,) tensors
+        """
+        if mono.dim() == 2:
+            mono = mono.squeeze(0)
+
+        total_samples = mono.shape[-1]
+
+        # No chunking if disabled or audio is short enough
+        if self.chunk_samples <= 0 or total_samples <= self.chunk_samples:
+            return self._separate_mono_single(mono)
+
+        # Process in chunks
+        logger.info(
+            f"Processing {total_samples / MODEL_SAMPLE_RATE:.1f}s audio in "
+            f"{self.chunk_samples / MODEL_SAMPLE_RATE:.1f}s chunks"
+        )
+
+        vocals_chunks = []
+        residual_chunks = []
+        step = self.chunk_samples - self.overlap_samples
+        chunk_idx = 0
+
+        for start in range(0, total_samples, step):
+            end = min(start + self.chunk_samples, total_samples)
+            chunk = mono[start:end]
+
+            # Handle last chunk if it's too short
+            if chunk.shape[-1] < self.overlap_samples * 2:
+                # Pad short final chunk
+                chunk = torch.nn.functional.pad(chunk, (0, self.overlap_samples * 2 - chunk.shape[-1]))
+
+            chunk_idx += 1
+            logger.info(f"  Chunk {chunk_idx}: {start / MODEL_SAMPLE_RATE:.1f}s - {end / MODEL_SAMPLE_RATE:.1f}s")
+
+            vocals, residual = self._separate_mono_single(chunk)
+            vocals_chunks.append(vocals)
+            residual_chunks.append(residual)
+
+            if end >= total_samples:
+                break
+
+        # Crossfade overlapping regions
+        vocals = crossfade_chunks(vocals_chunks, self.overlap_samples)
+        residual = crossfade_chunks(residual_chunks, self.overlap_samples)
+
+        # Trim to original length
+        vocals = vocals[:total_samples]
+        residual = residual[:total_samples]
+
         return vocals, residual
 
     def process_mono_mode(self, stereo: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -325,8 +589,19 @@ class VocalSeparator:
         residual_mag = residual_mono_stft.abs()
 
         # Soft masks based on magnitude ratios
-        vocals_mask = vocals_mag / (vocals_mag + residual_mag + eps)
-        residual_mask = residual_mag / (vocals_mag + residual_mag + eps)
+        if self.mask_power != 1.0:
+            vocals_mag = vocals_mag.pow(self.mask_power)
+            residual_mag = residual_mag.pow(self.mask_power)
+        denom = vocals_mag + residual_mag + eps
+        vocals_mask = vocals_mag / denom
+        residual_mask = residual_mag / denom
+        if self.mask_floor > 0.0:
+            floor = self.mask_floor
+            vocals_mask = vocals_mask.clamp(floor, 1.0 - floor)
+            residual_mask = residual_mask.clamp(floor, 1.0 - floor)
+            denom = vocals_mask + residual_mask + eps
+            vocals_mask = vocals_mask / denom
+            residual_mask = residual_mask / denom
 
         # Apply masks to original stereo channels
         vocals_stereo = []
@@ -381,6 +656,7 @@ class VocalSeparator:
             logger.info("Input is mono, processing directly")
             mono = waveform[0] if waveform.dim() == 2 else waveform
             vocals, residual = self.separate_mono(mono)
+            vocals = self._postprocess_vocals(vocals)
             return vocals.unsqueeze(0), residual.unsqueeze(0)
 
         # Stereo input - use selected mode
@@ -392,11 +668,21 @@ class VocalSeparator:
         }
 
         handler = mode_handlers[mode]
-        return handler(waveform)
+        vocals, residual = handler(waveform)
+        vocals = self._postprocess_vocals(vocals)
+        return vocals, residual
 
 
 def main() -> None:
     args = parse_args()
+    if args.mask_power <= 0:
+        raise ValueError("--mask-power must be > 0")
+    if not (0.0 <= args.mask_floor < 0.5):
+        raise ValueError("--mask-floor must be in [0, 0.5)")
+    if args.vocals_highpass_hz < 0:
+        raise ValueError("--vocals-highpass-hz must be >= 0")
+    if args.max_seconds < 0:
+        raise ValueError("--max-seconds must be >= 0")
 
     # Validate input file
     input_path = args.input.resolve()
@@ -420,6 +706,17 @@ def main() -> None:
 
     # Load audio
     waveform, original_sr = load_audio(input_path)
+    if args.max_seconds > 0:
+        max_samples = int(args.max_seconds * original_sr)
+        if max_samples <= 0:
+            raise ValueError("--max-seconds is too small for the current sample rate")
+        if waveform.shape[1] > max_samples:
+            waveform = waveform[:, :max_samples]
+            logger.info(
+                "Trimmed input to first %.1fs (%d samples)",
+                args.max_seconds,
+                max_samples,
+            )
 
     # Resample to model's sample rate
     waveform_48k = resample(waveform, original_sr, MODEL_SAMPLE_RATE)
@@ -428,18 +725,83 @@ def main() -> None:
     logger.info(f"Loading model: {args.model}")
     dtype_map = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}
     dtype = dtype_map[args.dtype]
+
     model = SAMAudio.from_pretrained(args.model)
     processor = SAMAudioProcessor.from_pretrained(args.model)
-    model = model.eval().to(device=args.device, dtype=dtype)
-    logger.info(f"Model loaded on {args.device} with dtype {args.dtype}")
+
+    # Optional multi-GPU offload (decoder/rankers) if available
+    num_gpus = torch.cuda.device_count()
+    device = args.device
+    decoder_device = args.decoder_device
+    ranker_device = args.ranker_device
+    text_device = args.text_encoder_device
+    vision_device = args.vision_encoder_device
+    if ranker_device is not None:
+        text_device = text_device or ranker_device
+        vision_device = vision_device or ranker_device
+    if (
+        decoder_device is None
+        and ranker_device is None
+        and text_device is None
+        and vision_device is None
+        and torch.cuda.is_available()
+        and num_gpus >= 3
+        and str(device).startswith("cuda")
+    ):
+        decoder_device = "cuda:1"
+        ranker_device = "cuda:2"
+        text_device = ranker_device
+        vision_device = ranker_device
+        logger.info(
+            "Using multi-GPU offload: main=%s decoder=%s ranker=%s",
+            device,
+            decoder_device,
+            ranker_device,
+        )
+
+    model = model.eval().to(device=device, dtype=dtype)
+    logger.info(f"Model loaded on {device} with dtype {args.dtype}")
+
+    aux_dtype = torch.float32
+    if decoder_device is not None and hasattr(model.audio_codec, "decoder"):
+        model.audio_codec.decoder.to(device=decoder_device, dtype=dtype)
+        logger.info(f"Moved DACVAE decoder to {decoder_device}")
+    if text_device is not None:
+        model.text_encoder.to(device=text_device, dtype=aux_dtype)
+    if vision_device is not None:
+        model.vision_encoder.to(device=vision_device, dtype=aux_dtype)
+    if ranker_device is not None:
+        if model.text_ranker is not None:
+            model.text_ranker.to(device=ranker_device, dtype=aux_dtype)
+        if model.visual_ranker is not None:
+            model.visual_ranker.to(device=ranker_device, dtype=aux_dtype)
+    else:
+        if model.text_ranker is not None:
+            model.text_ranker.to(device=device, dtype=aux_dtype)
+        if model.visual_ranker is not None:
+            model.visual_ranker.to(device=device, dtype=aux_dtype)
+
+    # Calculate chunking parameters
+    chunk_seconds = args.chunk_seconds
+    chunk_samples = int(chunk_seconds * MODEL_SAMPLE_RATE) if chunk_seconds > 0 else 0
+    overlap_samples = int(args.overlap_seconds * MODEL_SAMPLE_RATE) if chunk_seconds > 0 else 0
 
     # Create separator
     separator = VocalSeparator(
         model=model,
         processor=processor,
-        device=args.device,
+        device=device,
+        dtype=dtype,
         description=args.description,
         candidates=args.candidates,
+        candidate_batch_size=args.candidate_batch_size,
+        ranker_batch_size=args.ranker_batch_size,
+        mask_power=args.mask_power,
+        mask_floor=args.mask_floor,
+        vocals_highpass_hz=args.vocals_highpass_hz,
+        vocals_gate_db=args.vocals_gate_db,
+        chunk_samples=chunk_samples,
+        overlap_samples=overlap_samples,
     )
 
     # Separate
